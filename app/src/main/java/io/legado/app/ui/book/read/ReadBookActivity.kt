@@ -27,6 +27,8 @@ import io.legado.app.constant.AppConst
 import io.legado.app.constant.AppLog
 import io.legado.app.constant.BookType
 import io.legado.app.constant.EventBus
+import io.legado.app.constant.IntentAction
+import android.os.Environment
 import io.legado.app.constant.PreferKey
 import io.legado.app.constant.Status
 import io.legado.app.data.appDb
@@ -40,6 +42,7 @@ import io.legado.app.help.IntentData
 import io.legado.app.help.TTS
 import io.legado.app.help.book.BookHelp
 import io.legado.app.help.book.ContentProcessor
+import io.legado.app.help.book.getExportFileName
 import io.legado.app.help.book.isAudio
 import io.legado.app.help.book.isEpub
 import io.legado.app.help.book.isLocal
@@ -47,6 +50,10 @@ import io.legado.app.help.book.isLocalTxt
 import io.legado.app.help.book.isMobi
 import io.legado.app.help.book.removeType
 import io.legado.app.help.book.update
+import io.legado.app.utils.HtmlFormatter
+import java.io.File
+import java.nio.charset.Charset
+import kotlinx.coroutines.Dispatchers.Main
 import io.legado.app.help.config.AppConfig
 import io.legado.app.help.config.ReadBookConfig
 import io.legado.app.help.config.ReadTipConfig
@@ -64,6 +71,7 @@ import io.legado.app.model.analyzeRule.AnalyzeRule.Companion.setChapter
 import io.legado.app.model.analyzeRule.AnalyzeRule.Companion.setCoroutineContext
 import io.legado.app.model.localBook.EpubFile
 import io.legado.app.model.localBook.MobiFile
+import io.legado.app.model.webBook.WebBook
 import io.legado.app.receiver.NetworkChangedListener
 import io.legado.app.receiver.TimeBatteryReceiver
 import io.legado.app.service.BaseReadAloudService
@@ -112,9 +120,14 @@ import io.legado.app.utils.getPrefString
 import io.legado.app.utils.hexString
 import io.legado.app.utils.iconItemOnLongClick
 import io.legado.app.utils.invisible
+import io.legado.app.utils.FileDoc
+import io.legado.app.utils.checkWrite
+import io.legado.app.utils.enableCustomExport
+import io.legado.app.utils.isContentScheme
 import io.legado.app.utils.isAbsUrl
 import io.legado.app.utils.isTrue
 import io.legado.app.utils.launch
+import io.legado.app.utils.startService
 import io.legado.app.utils.navigationBarGravity
 import io.legado.app.utils.observeEvent
 import io.legado.app.utils.observeEventSticky
@@ -210,6 +223,30 @@ class ReadBookActivity : BaseReadBookActivity(),
             viewModel.saveImage(it.value, uri)
         }
     }
+    
+    private val exportBookPathKey = "exportBookPath"
+    private val exportDir = registerForActivityResult(HandleFileContract()) { result ->
+        var isReadyPath = false
+        var dirPath = ""
+        result.uri?.let { uri ->
+            if (uri.isContentScheme()) {
+                ACache.get().put(exportBookPathKey, uri.toString())
+                dirPath = uri.toString()
+                isReadyPath = true
+            } else {
+                uri.path?.let { path ->
+                    ACache.get().put(exportBookPathKey, path)
+                    dirPath = path
+                    isReadyPath = true
+                }
+            }
+        }
+        if (!isReadyPath) {
+            return@registerForActivityResult
+        }
+        startExport(dirPath)
+    }
+    
     private var menu: Menu? = null
     private var backupJob: Job? = null
     private var tts: TTS? = null
@@ -510,6 +547,7 @@ class ReadBookActivity : BaseReadBookActivity(),
             }
 
             R.id.menu_download -> showDownloadDialog()
+            R.id.menu_export -> exportCurrentBook()
             R.id.menu_add_bookmark -> addBookmark()
             R.id.menu_simulated_reading -> showSimulatedReading()
             R.id.menu_edit_content -> showDialogFragment(ContentEditDialog())
@@ -1586,6 +1624,221 @@ class ReadBookActivity : BaseReadBookActivity(),
                 ReadBook.setProgress(progress)
             }
             noButton()
+        }
+    }
+
+    private fun exportCurrentBook() {
+        val book = ReadBook.book ?: return
+        lifecycleScope.launch {
+            // 1. 先尝试使用默认的Download目录
+            val downloadDir = withContext(IO) {
+                try {
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                } catch (e: Exception) {
+                    null
+                }
+            }
+            
+            // 2. 检查Download目录是否可用
+            if (downloadDir != null) {
+                val downloadPath = downloadDir.absolutePath
+                val canWrite = withContext(IO) {
+                    try {
+                        // 尝试写一个临时文件测试权限
+                        val testFile = File(downloadDir, ".legado_test_${System.currentTimeMillis()}")
+                        val canCreate = testFile.createNewFile()
+                        if (canCreate) {
+                            testFile.delete()
+                        }
+                        canCreate
+                    } catch (e: Exception) {
+                        false
+                    }
+                }
+                if (canWrite) {
+                    // 3. 如果Download目录可用，直接使用
+                    startExport(downloadPath)
+                    return@launch
+                }
+            }
+            
+            // 4. 如果Download目录不行，检查之前保存的路径
+            val savedPath = ACache.get().getAsString(exportBookPathKey)
+            if (!savedPath.isNullOrEmpty() && withContext(IO) { 
+                try {
+                    val dir = File(savedPath)
+                    val testFile = File(dir, ".legado_test_${System.currentTimeMillis()}")
+                    val canCreate = testFile.createNewFile()
+                    if (canCreate) {
+                        testFile.delete()
+                    }
+                    canCreate
+                } catch (e: Exception) {
+                    false
+                }
+            }) {
+                startExport(savedPath)
+                return@launch
+            }
+            
+            // 5. 都不行，让用户选择
+            selectExportFolder()
+        }
+    }
+
+    private fun selectExportFolder() {
+        val default = arrayListOf<SelectItem<Int>>()
+        val path = ACache.get().getAsString(exportBookPathKey)
+        if (!path.isNullOrEmpty()) {
+            default.add(SelectItem(path, -1))
+        }
+        exportDir.launch {
+            otherActions = default
+        }
+    }
+
+    private fun startExport(dirPath: String) {
+        val book = ReadBook.book ?: return
+        lifecycleScope.launch {
+            val chapters = withContext(IO) {
+                appDb.bookChapterDao.getChapterList(book.bookUrl)
+            }
+            if (chapters.isEmpty()) {
+                toastOnUi("当前书籍没有章节信息，请先刷新目录")
+                return@launch
+            }
+            // 先获取书籍源
+            val bookSource = if (!book.isLocal) {
+                withContext(IO) {
+                    appDb.bookSourceDao.getBookSource(book.origin)
+                }
+            } else {
+                null
+            }
+            if (!book.isLocal && bookSource == null) {
+                toastOnUi("无法找到书源，无法导出")
+                return@launch
+            }
+            // 检查并加载未缓存的章节
+            var loadedCount = 0
+            val totalChapters = chapters.size
+            toastOnUi("正在准备导出《${book.name}》...")
+            withContext(IO) {
+                for ((index, chapter) in chapters.withIndex()) {
+                    val existingContent = BookHelp.getContent(book, chapter)
+                    if (existingContent.isNullOrEmpty() && !book.isLocal) {
+                        // 章节未缓存，需要加载
+                        try {
+                            if (bookSource != null) {
+                                WebBook.getContentAwait(bookSource, book, chapter, needSave = true)
+                                loadedCount++
+                            }
+                        } catch (e: Exception) {
+                            e.printStackTrace()
+                            // 单个章节加载失败继续尝试下一个
+                        }
+                    }
+                    // 每5个章节更新一次提示，更频繁的进度显示
+                    if ((index + 1) % 5 == 0 || index + 1 == totalChapters) {
+                        withContext(Main) {
+                            toastOnUi("准备导出：${index + 1}/$totalChapters 章节${if (loadedCount > 0) " (新增缓存$loadedCount)" else ""}")
+                        }
+                    }
+                }
+            }
+            // 全部处理完成，开始导出
+            doExport(dirPath, book)
+        }
+    }
+    
+    private fun doExport(dirPath: String, book: Book) {
+        lifecycleScope.launch {
+            try {
+                val fileName = book.getExportFileName("txt")
+                val contentProcessor = ContentProcessor.get(book.name, book.origin)
+                val useReplace = AppConfig.exportUseReplace && book.getUseReplaceRule()
+                val stringBuilder = StringBuilder()
+                
+                // 添加书籍信息
+                stringBuilder.append("${book.name}\n")
+                stringBuilder.append("${getString(R.string.author_show, book.getRealAuthor())}\n")
+                stringBuilder.append("${getString(R.string.intro_show, "\n" + HtmlFormatter.format(book.getDisplayIntro()))}\n\n")
+                
+                // 获取所有章节
+                val chapters = withContext(IO) {
+                    appDb.bookChapterDao.getChapterList(book.bookUrl)
+                }
+                
+                toastOnUi("正在导出《${book.name}》...")
+                
+                // 逐个处理章节
+                for ((index, chapter) in chapters.withIndex()) {
+                    val content = BookHelp.getContent(book, chapter)
+                    val content1 = contentProcessor
+                        .getContent(
+                            book,
+                            chapter.apply { isVip = false },
+                            content ?: if (chapter.isVolume) "" else "null",
+                            includeTitle = !AppConfig.exportNoChapterName,
+                            useReplace = useReplace,
+                            chineseConvert = false,
+                            reSegment = false
+                        ).toString()
+                    stringBuilder.append("\n\n").append(content1)
+                    
+                    // 每处理10章更新一次提示
+                    if ((index + 1) % 10 == 0 || index + 1 == chapters.size) {
+                        withContext(Main) {
+                            toastOnUi("导出进度：${index + 1}/${chapters.size}")
+                        }
+                    }
+                }
+                
+                // 只使用简单的File方式！完全避开FileDoc！
+                withContext(IO) {
+                    var dir: File? = null
+                    
+                    // 先尝试用户选择的路径
+                    if (dirPath.startsWith("/")) {
+                        dir = File(dirPath)
+                    } else {
+                        val uri = dirPath.toUri()
+                        if (uri.scheme == "file") {
+                            dir = File(uri.path)
+                        }
+                    }
+                    
+                    // 如果用户选择的路径不行，使用默认路径
+                    if (dir == null) {
+                        dir = getExternalFilesDir(null)
+                    }
+                    
+                    // 如果有了目录，开始保存
+                    if (dir != null) {
+                        // 确保目录存在
+                        if (!dir.exists()) {
+                            dir.mkdirs()
+                        }
+                        
+                        // 创建文件
+                        val file = File(dir, fileName)
+                        file.writeText(stringBuilder.toString(), Charset.forName(AppConfig.exportCharset))
+                        
+                        withContext(Main) {
+                            toastOnUi("✅ 导出《${book.name}》成功！\n保存位置：${file.absolutePath}")
+                        }
+                    } else {
+                        withContext(Main) {
+                            toastOnUi("❌ 导出失败：无法找到保存目录！")
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+                withContext(Main) {
+                    toastOnUi("❌ 导出失败：${e.localizedMessage}")
+                }
+            }
         }
     }
 

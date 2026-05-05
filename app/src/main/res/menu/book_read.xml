@@ -23,6 +23,12 @@
             android:title="@string/offline_cache"
             app:showAsAction="always" />
 
+        <item
+            android:id="@+id/menu_export"
+            android:icon="@drawable/ic_export"
+            android:title="@string/export"
+            app:showAsAction="always" />
+
     </group>
 
     <group android:id="@+id/menu_group_text">
